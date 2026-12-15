@@ -47,6 +47,18 @@ classdef (Sealed) PulseStreamerNewClass < PulseGenerator
         end
     end
     
+    methods
+        function delete(obj)
+            % On clear all / MATLAB exit: all outputs to 0, so the fast AOM
+            % switch (and the MW gates) close even if the laser objects were
+            % cleared after this one and could not do it themselves.
+            try
+                if ~isempty(obj.ps); obj.ps.constant(OutputState(0, 0, 0)); end
+            catch
+            end
+        end
+    end
+
     %% Channel operation
     methods
         function on(obj, channels)
@@ -88,6 +100,34 @@ classdef (Sealed) PulseStreamerNewClass < PulseGenerator
             end
         end
 
+        function streamContinuously(obj, S)
+            % Stream S on an endless loop, without blocking.
+            % The PulseStreamer takes nRuns < 0 to mean "repeat until told
+            % otherwise"; PulseGenerator.repeats cannot carry that, since it
+            % validates as a positive integer.
+            obj.setSequence(S);
+
+            % The conversion below is deliberately a copy of the one in
+            % sendToHardware rather than a shared helper: that method is on
+            % the path every experiment takes, and this feature is not worth
+            % any risk to it.
+            seq = BooleanHelper.ifTrueElse(obj.delayFixed, obj.delayFixedSequence, obj.sequence);
+            pulses = seq.getPulses();
+            sequences = [];
+            for i = 1:length(pulses)
+                p = pulses(i);
+                onChannels = obj.channelName2Address(p.getOnChannels);
+                sequences = sequences + P(p.duration * 1e3, onChannels, 0, 0);
+            end
+            psSequence = convert_PPH_to_PSSequence(sequences);
+
+            obj.ps.stream(psSequence, -1, OutputState.Zero());
+            if obj.trigger == PSTriggerStart.Software
+                obj.ps.startNow;
+            end
+            obj.sequenceInMemory = true;
+        end
+        
         function sendToHardware(obj)
             % Creates sequence in form legible to hardware
             finalOutputState = OutputState(0,0,0);
@@ -106,6 +146,13 @@ classdef (Sealed) PulseStreamerNewClass < PulseGenerator
             end
             seq_new = convert_PPH_to_PSSequence(sequences); % In the future, need to use the new builder functions
             obj.ps.stream(seq_new, obj.repeats, finalOutputState);
+
+            % Streaming replaces the constant output, and the sequence ends
+            % in finalOutputState (all zero): nothing is held on any more.
+            % Record that and tell the switches, so e.g. the "Fast AOM
+            % Switch" checkbox shows off after an experiment instead of on.
+            obj.onChannelsBinary = 0;
+            obj.sendEvent(struct('onChannels', 0));
         end
         
         function TF = hasFinished(obj)

@@ -7,7 +7,7 @@ classdef Setup < handle
     end
     
     properties (Hidden, Constant)
-        NEEDED_FIELDS = {'lasers', 'niDaq', 'pulseGenerator', 'setupNumber', 'spcm'}; % 'stages' deleted - Yachel
+        NEEDED_FIELDS = {'lasers', 'daq', 'pulseGenerator', 'setupNumber', 'spcm'}; % 'stages' deleted - Yachel
     end
     
     methods (Static)
@@ -40,10 +40,24 @@ classdef Setup < handle
             end
             
             obj.displaySetupMode();	% Show the user what Setup is being run
-                        
-            %%%% init important objects %%%%
             PulseGenerator.create(jsonStruct.pulseGenerator);
-            NiDaq.create(jsonStruct.niDaq);
+
+            %%%% init important objects %%%%
+            %%%% NEW: instantiate correct DAQ class %%%%
+            if isfield(jsonStruct, 'daq')
+                switch lower(jsonStruct.daq.type)
+                    case 'nidaq'
+                        Daq.create(jsonStruct.daq);
+                    case 'arduinodac'
+                        Daq.create(jsonStruct.daq);
+                    otherwise
+                        error('Unknown Daq type: %s', jsonStruct.Daq.type);
+                end
+            else
+                error('No Daq field found in JSON.');
+            end
+
+            
             Spcm.create(jsonStruct.spcm);
             ImageScanResult.init;
             StageScanner.init;

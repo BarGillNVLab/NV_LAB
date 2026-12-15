@@ -89,6 +89,10 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
         appendBlank = 0             % double. in us. the duration of zero I,Q to append to the waveform.
         baseband = [];              % double, MHz. user defined baseband for the AWG
         frequencyInternal           % double, MHz. populated automatically if needed to save obj.frequency parameters before they are changed
+        
+        autosaveReason = '';
+
+        
         % clearAWG = true             % logical. Whether to clear the sequences from the awg or not. Default is true.
 %         IQ.wv_path;             % string array
 %         IQ.IQ_arrays; % creating a 2x1x3 matrix. [2,i,j] - 2: I&Q, i: IQ vector length, j: number of segments. if IQ vector length = 1, we will create a constant I&Q with that value.
@@ -118,13 +122,21 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
         pausedAverage = false;
         clearAWG = true;            % if true, clear all waveforms and sequences from memory
     end
+
+    properties (Hidden)
+        % false while an unattended loop (ScanLoop) runs this experiment: no
+        % dialogs at start - parameter changes restart it, and tracking
+        % carries on with its current reference instead of asking.
+        askQuestions = true;
+        lastSavedFile = '';     % full path of the last file this experiment was saved to
+    end
     
-    properties (Dependent, Access = {?Experiment, ?ViewExperimentPlot}) % Inclusion of ?Experiment gives access to its subclasses
+    properties (Dependent, Access = {?Experiment, ?ViewExperimentPlot, ?ViewExperimentRunControl}) % Inclusion of ?Experiment gives access to its subclasses
         totalNumberOfParams
     end
     
     % For plotting
-    properties (Hidden, Access = {?Experiment, ?ViewExperimentPlot}) % Inclusion of ?Experiment gives access to its subclasses
+    properties (Hidden, Access = {?Experiment, ?ViewExperimentPlot, ?ViewExperimentRunControl}) % Inclusion of ?Experiment gives access to its subclasses
         gAxes
         isPlotAlternate = false;
         isPlotAlternateAvailable = false;
@@ -136,8 +148,11 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
     end
     
     properties (Constant)
-        PATH_ALL_EXPERIMENTS = sprintf('%sControl code\\%s\\Experiment\\Experiments\\', ...
-            PathHelper.getPathToNvLab(), PathHelper.SetupMode);
+        % Resolved from the location of the source tree this code is running
+        % from, so that experiment discovery works in any checkout. It used
+        % to be hardcoded to 'C:\lab\NV_LAB\src\...', which silently made
+        % getExperimentNames() return nothing anywhere else.
+        PATH_ALL_EXPERIMENTS = PathHelper.getSourceSubfolder('Experiment', 'Experiments');
         PATH_CALIBRATIONS = [Experiment.PATH_ALL_EXPERIMENTS, 'Calibrations\']
         
         EVENT_DATA_UPDATED = 'dataUpdated'                  % when something changed regarding the plot (new data, change in x\y axis, change in x\y labels)
@@ -150,6 +165,7 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
         % Exception handling
         EXCEPTION_ID_NO_EXPERIMENT = 'getExp:noExp';
         EXCEPTION_ID_NOT_CURRENT = 'getExp:notCurrExp';
+        EXCEPTION_ID_NO_SEQUENCE_PREVIEW = 'exp:noSequencePreview';
     end
     
     %% General
@@ -202,6 +218,52 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
             obj.MWChannel = {fgCell{1}.pgChannelName}; % this is temp, it should be chosen based on the default fg in signalGenerator
         end
         
+        function S = buildSequence(obj)
+            % Build this Experiment's pulse Sequence, WITHOUT touching any
+            % hardware.
+            %
+            % This exists so that a GUI can show what the sequence looks
+            % like while the user edits parameters, which it cannot do by
+            % calling prepare(): prepare() configures the frequency
+            % generator, pulse generator and SPCM as a side effect.
+            %
+            % An Experiment opts in by moving the sequence construction out
+            % of prepare() into here, and having prepare() call it:
+            %
+            %   function prepare(obj)
+            %       ... set up hardware ...
+            %       S = obj.buildSequence();
+            %       pg.setSequence(S);
+            %       ...
+            %   end
+            %
+            % The default implementation declines, and the GUI falls back to
+            % offering an explicit (hardware-touching) preview instead.
+            error(Experiment.EXCEPTION_ID_NO_SEQUENCE_PREVIEW, ...
+                '%s does not support building its sequence without hardware.', class(obj));
+        end
+
+        function tf = hasSequencePreview(obj)
+            % True when buildSequence() is implemented by this Experiment,
+            % and so a live (hardware-free) sequence preview is available.
+            mc = metaclass(obj);
+            idx = strcmp({mc.MethodList.Name}, 'buildSequence');
+            tf = any(idx) && ~strcmp(mc.MethodList(find(idx, 1)).DefiningClass.Name, 'Experiment');
+        end
+
+        function spec = guiParameterSpec(obj)
+            % Which properties the experiment sidebar should offer for
+            % editing, and how to present them.
+            %
+            % The default is built by reflection over the public properties,
+            % which works for every Experiment without any per-class effort.
+            % Override this to curate the list - order, labels, units and
+            % closed sets of values - for an Experiment people use often.
+            %
+            % See also EXPGUIPARAM
+            spec = ExpGuiParam.fromReflection(obj);
+        end
+
         function cellOfStrings = getAllExpParameterProperties(obj)
             % Get all the property-names of properties from the
             % Experiment object that are from type "ExpParameter"
@@ -499,6 +561,8 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
             spcm = getObjByName(Spcm.NAME);
             if isa(spcm, 'SpcmTimeTaggerControlledNiDaqEnabled') %currently available only with the timetagger
                 spcm.countWithLifeTime = obj.countWithLifeTime;
+            elseif isa(spcm, 'SpcmTimeTaggerControlledArduinoDaqEnabled')
+                spcm.countWithLifeTime = obj.countWithLifeTime;
             end
             obj.changeFlag = true; %use different method to compute counts
         end
@@ -532,11 +596,11 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
                 obj.changeFlag = false;
                 
                 % Dialog box
-                % strQuestion = sprintf('Critical parameters have been changed!\n Do you want to restart the Experiment?');
-                % strTitle = 'Parameters changed';
-                % if QuestionUserYesNo(strTitle, strQuestion)
-                %     obj.restartFlag = true;
-                % end
+                strQuestion = sprintf('Critical parameters have been changed!\n Do you want to restart the Experiment?');
+                strTitle = 'Parameters changed';
+                if ~obj.askQuestions || QuestionUserYesNo(strTitle, strQuestion)
+                    obj.restartFlag = true;
+                end
             end
             if obj.restartFlag
                 % Resetting data
@@ -547,7 +611,7 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
                     tracker = getObjByName(Tracker.NAME);
                     if isempty(tracker); throwBaseObjException(Tracker.Name); end
                     trackablePos = tracker.getTrackable(TrackablePosition.NAME);
-                    if ~trackablePos.isHistoryEmpty ...
+                    if obj.askQuestions && ~trackablePos.isHistoryEmpty ...
                             && QuestionUserYesNo('Restart tracking?', 'Do you want to restart tracking?')
                         trackablePos.resetTrack
                     end
@@ -620,7 +684,31 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
             obj.stopFlag = true;
             obj.wrapUp;
             sendEventExpPaused(obj);
-            
+
+            % Autosave when the run stops -- completed, paused, or halted.
+            % The flag is read only here, so the GUI checkbox can be toggled
+            % at any point during the run. currIter >= first means at least
+            % one average completed in THIS invocation (guards against
+            % re-saving when Start is pressed on an already-finished run).
+            if obj.shouldAutosave && obj.currIter >= first
+                if obj.currIter >= obj.averages
+                    obj.autosaveReason = sprintf('run completed, %d averages', obj.currIter);
+                else
+                    obj.autosaveReason = sprintf('run stopped after %d of %d averages', ...
+                        obj.currIter, obj.averages);
+                end
+                try
+                    obj.save;   % onEvent() prints the filename on success
+                catch err
+                    obj.autosaveReason = '';
+                    err2warning(err)
+                end
+                if ~isempty(obj.autosaveReason)
+                    % No success event arrived -- the save did not complete
+                    obj.autosaveReason = '';
+                    obj.sendWarning('Autosave was requested, but no file was written.')
+                end
+            end
             % Turn off helmholtz if exist
             if ~isempty(h)
                 if strcmp(h.helmControl, h.CONTROL_STATE{2})
@@ -890,6 +978,8 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
                     xAxisParam = obj.mCurrentXAxisParam;
                 end
             else % We are not in alternate plot, but there is something to plot
+%                 obj.signalParam.value = mean(obj.normSig,2);
+%                 obj.signalParam.sterr = mean(obj.normSterr,2);
                 dataParam = obj.signalParam;
                 if isa(obj.signalParam2, 'ExpParameter') && ~isempty(obj.signalParam2.value) % Check if we have a second signal to plot over the first
                     dataParam2Plus = obj.signalParam2;
@@ -1001,7 +1091,13 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
                     
                 folder = event.extraInfo.(SaveLoad.EVENT_FOLDER);
                 filename = event.extraInfo.(SaveLoad.EVENT_FILENAME);
+                obj.lastSavedFile = PathHelper.joinToFullPath(folder, filename);
                 obj.savePlot(folder, filename);
+                if ~isempty(obj.autosaveReason)
+                    fprintf('[%s] Autosaved (%s)\n       %s\n', ...
+                        obj.NAME, obj.autosaveReason, PathHelper.joinToFullPath(folder, filename));
+                    obj.autosaveReason = '';
+                end
                 return
             end
             
@@ -1103,6 +1199,8 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
             s = spcm.readFromExperiment;
             if spcm.hasPhotodiode; spcm.stopExperimentCount; end
             if isa(spcm, 'SpcmTimeTaggerControlledNiDaqEnabled'); spcm.stopExperimentCount; end
+            if isa(spcm, 'SpcmTimeTaggerControlledArduinoDaqEnabled'); spcm.stopExperimentCount; end
+
         end
         
         function name = getFgName(FG)
@@ -1132,7 +1230,7 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
     end
     
     methods (Access = protected)
-        function [signal, sterr] = processData(obj, rawData)
+        function [signal, sterr, normSig, normSterr] = processData(obj, rawData)
             kc = 1e3;     % kilocounts
             musec = 1e-6;   % microseconds
             
@@ -1176,7 +1274,8 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
             s = (reshape(rawData, m, n))';
             
             timeNormalization = [obj.detectionDuration obj.referenceDetectionDuration]*musec;
-            if isprop(obj, 'weakDetectionDuration'), timeNormalization = [obj.weakDetectionDuration(obj.param_idx) obj.detectionDuration obj.referenceDetectionDuration]*musec; end
+%             if isprop(obj, 'weakDetectionDuration'), timeNormalization = [obj.weakDetectionDuration(obj.param_idx) obj.detectionDuration obj.referenceDetectionDuration]*musec; end
+            if isprop(obj, 'weakDetectionDuration'), timeNormalization = [obj.tauProbe obj.detectionDuration obj.referenceDetectionDuration]*musec; end
 
             if length(timeNormalization) ~= m &&  length(timeNormalization) > 1
                 if length(timeNormalization) == m/2
@@ -1192,26 +1291,79 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
                 s = obj.checkGlitchInRawData(rawData, s);
             end
 
+%             start = BooleanHelper.ifTrueElse(size(s,1) > 10, 2, 1);     % removing the first repeat because the first detection is not after init sequence. Yachel 08.05.22
+% %             if spcm.hasPhotodiode
+%                 % normalization of the signal before avarage, to reduce low frequency noise. Yachel 03/25
+%                 refSignal = s(:, 1:2:end) ./ s(:, 2:2:end);
+%                 ref = mean(s(start:end, 2:2:end), "omitnan");
+%                 s(:, 1:2:end) = ref .* refSignal;
+%                 s(:, 2:2:end) = ref +  refSignal * 0;
+% %             end
+% 
+%             signal = mean(s(start:end, :), "omitnan");                  % "omitnan" to ignore bad repeat and not throw all this point. added by yachel 23.07.23
+%             sterr = ste(s(start:end, :));
+%             normSig = mean(s(start:end, 1)./s(start:end, 2), "omitnan");
+%             normSterr = ste(s(start:end, 1)./s(start:end, 2));
+
+
+
+            % lion - fix for inf or NaN in the SPCM readout 25/08/2026
             start = BooleanHelper.ifTrueElse(size(s,1) > 10, 2, 1);     % removing the first repeat because the first detection is not after init sequence. Yachel 08.05.22
-            if spcm.hasPhotodiode
-                % normalization of the signal before avarage, to reduce low frequency noise. Yachel 03/25
-                refSignal = s(:, 1:2:end) ./ s(:, 2:2:end);
-                ref = mean(s(start:end, 2:2:end), "omitnan");
-                s(:, 1:2:end) = ref .* refSignal;
-                s(:, 2:2:end) = ref +  refSignal * 0;
-            end
+
+            % Guard against empty detection windows. A reference gate with
+            % zero counts makes the ratio Inf, and "omitnan" does NOT filter
+            % Inf -- a single bad repeat would poison the whole average.
+            % Map zero-count and non-finite entries to NaN so omitnan can
+            % actually drop them.
+%             sRef = s(:, 2:2:end);
+%             sRef(sRef <= 0 | ~isfinite(sRef)) = NaN;
+% 
+%             % normalization of the signal before avarage, to reduce low frequency noise. Yachel 03/25
+%             refSignal = s(:, 1:2:end) ./ sRef;
+%             refSignal(~isfinite(refSignal)) = NaN;
+% 
+%             ref = mean(sRef(start:end, :), "omitnan");
+%             ref(~isfinite(ref)) = 1;        % no counts at all: keep sizes valid
+% 
+%             s(:, 1:2:end) = ref .* refSignal;
+%             s(:, 2:2:end) = ref + refSignal * 0;
 
             signal = mean(s(start:end, :), "omitnan");                  % "omitnan" to ignore bad repeat and not throw all this point. added by yachel 23.07.23
             sterr = ste(s(start:end, :));
 
+            ratio = s(start:end, 1) ./ s(start:end, 2);
+            ratio(~isfinite(ratio)) = NaN;
+            nValid = sum(~isnan(ratio));
+            if nValid == 0
+                normSig   = NaN;            % nothing usable at this point
+                normSterr = NaN;
+            else
+                normSig   = mean(ratio, "omitnan");
+                normSterr = ste(ratio);
+            end
+            if ~isfinite(normSig);   normSig   = NaN; end
+            if ~isfinite(normSterr); normSterr = NaN; end
+            
             if ~spcm.hasPhotodiode
-                signal = signal./timeNormalization/kc;      %kcounts per second
-                sterr = sterr./timeNormalization/kc;        % convert to kcps
+                % added by Ittai for weak measurement without normalization
+                if isprop(obj, 'weakDetectionDuration')
+                    signal = signal./timeNormalization/kc;
+                    sterr = sterr./timeNormalization/kc;
+%                     normSig = normSig./timeNormalization/kc;
+%                     normSterr = normSterr./timeNormalization/kc;
+                else
+                    signal = signal./timeNormalization/kc;      %kcounts per second
+                    sterr = sterr./timeNormalization/kc;        % convert to kcps
+%                     normSig = normSig./timeNormalization/kc;
+%                     normSterr = normSterr./timeNormalization/kc;
+                end
             else
                 if spcm.detectionWithGI
                     timeNormalization = timeNormalization / musec;
                     signal = signal./timeNormalization./spcm.GIgain; %kcounts per second
                     sterr = sterr./timeNormalization./spcm.GIgain; % convert to kcps
+%                     normSig = normSig./timeNormalization./spcm.GIgain;
+%                     normSterr = normSterr./timeNormalization./spcm.GIgain;
                 end
             end
 
@@ -1219,6 +1371,8 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
                 d =  obj.detectionPeriodsPerRepeat;
                 signal = reshape(signal, d, m/d);
                 sterr = reshape(sterr, d, m/d);
+                normSig = reshape(normSig, d, m/d);
+                normSterr = reshape(normSterr, d, m/d);
             end
         end
 
@@ -1335,6 +1489,10 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
             
             obj.signal = zeros(obj.detectionPeriodsPerRepeat * obj.runsPerPerform, obj.getTotalNumberOfParams, obj.averages);
             obj.sterr = zeros(obj.detectionPeriodsPerRepeat * obj.runsPerPerform, obj.getTotalNumberOfParams, obj.averages);
+            if isprop(obj, 'normSig')
+                obj.normSig = squeeze(zeros(obj.detectionPeriodsPerRepeat * obj.runsPerPerform / 2, obj.getTotalNumberOfParams, obj.averages));
+                obj.normSterr = squeeze(zeros(obj.detectionPeriodsPerRepeat * obj.runsPerPerform / 2, obj.getTotalNumberOfParams, obj.averages));
+            end
             
             obj.signalParam.value = [];
             obj.signalParam2.value = [];
@@ -1349,6 +1507,8 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
             spcm = getObjByName(Spcm.NAME);
             if isa(spcm, 'SpcmTimeTaggerControlledNiDaqEnabled')
                spcm.clearExperimentRead();
+            elseif isa(spcm, 'SpcmTimeTaggerControlledArduinoDaqEnabled') %currently available only with the timetagger
+                spcm.clearExperimentRead();
             end
 
             % clear all sequences from the experiment object and AWG instrument
@@ -1609,19 +1769,29 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
             if spcm.hasLaserRef()
                 spcm.balancedMeas = obj.balancedMeas;
             end
-            spcm.setSPCMEnable(true);
-            numScans = obj.detectionPeriodsPerRepeat*obj.repeats;
-            
-            if isa(spcm, 'SpcmTimeTaggerControlledNiDaqEnabled')   %just checking. added by rotem 29.1.21
-                 numScans = obj.detectionPeriodsPerRepeat*obj.repeats*obj.getTotalNumberOfParams*obj.runsPerPerform; %obj.runsPerPerform added by yachel 29.6.21
-            end
-            
-            seqTime = pg.sequenceDuration() * 1e-6; % Multiplication in 1e-6 is for converting usecs to secs.
-            timeout = 2 * seqTime * obj.repeats;  % some multiple of the actual duration
-            spcm.prepareExperimentCount(numScans, timeout, obj.getTotalNumberOfParams*obj.runsPerPerform); % obj.getTotalNumberOfParams added by rotem 18.4.21 %obj.runsPerPerform added by yachel 29.6.21
+            obj.prepareExperimentCounter(spcm, pg);
             if isempty(obj.averagesTimeStamp)
                 obj.averagesTimeStamp = zeros(obj.averages, 6);
             end
+        end
+
+        function prepareExperimentCounter(obj, spcm, pg)
+            % Create (and start) the SPCM counting task for this sequence.
+            % Also used to rebuild it in the middle of a run: any NI-DAQ
+            % error resets the whole card (NiDaq.checkError), which kills
+            % the task, so a retry must start from a fresh one.
+            spcm.setSPCMEnable(true);
+            numScans = obj.detectionPeriodsPerRepeat*obj.repeats;
+
+            if isa(spcm, 'SpcmTimeTaggerControlledNiDaqEnabled')   %just checking. added by rotem 29.1.21
+                 numScans = obj.detectionPeriodsPerRepeat*obj.repeats*obj.getTotalNumberOfParams*obj.runsPerPerform; %obj.runsPerPerform added by yachel 29.6.21
+            elseif isa(spcm, 'SpcmTimeTaggerControlledArduinoDaqEnabled')
+                numScans = obj.detectionPeriodsPerRepeat*obj.repeats*obj.getTotalNumberOfParams*obj.runsPerPerform; %obj.runsPerPerform added by yachel 29.6.21
+            end
+
+            seqTime = pg.sequenceDuration() * 1e-6; % Multiplication in 1e-6 is for converting usecs to secs.
+            timeout = 2 * seqTime * obj.repeats;  % some multiple of the actual duration
+            spcm.prepareExperimentCount(numScans, timeout, obj.getTotalNumberOfParams*obj.runsPerPerform); % obj.getTotalNumberOfParams added by rotem 18.4.21 %obj.runsPerPerform added by yachel 29.6.21
         end
 
         function validateCellInput(obj, varargin)
@@ -2112,17 +2282,14 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
             
             persistent expNames expClassNames
             if isempty(expNames)
-                % Get 'regular' Experiments
-                path = Experiment.PATH_ALL_EXPERIMENTS;
-                [~, expFileNames] = PathHelper.getAllFilesInFolder(path, 'm');
-                % Get Callibration Experiments
-                path2 = Experiment.PATH_CALIBRATIONS;
-                [~, calibFileNames] = PathHelper.getAllFilesInFolder(path2, 'm');
-                % Get Trackables
-                path3 = Trackable.PATH_ALL_TRACKABLES;
-                [~, trckblFileNames] = PathHelper.getAllFilesInFolder(path3, 'm');
-                % Join
-                expFileNames = [expFileNames, calibFileNames, trckblFileNames];
+                % Each folder is scanned independently: one unreachable
+                % folder (e.g. Trackables, which resolves against the Google
+                % Drive "NV Lab" folder and errors when it is not mounted)
+                % must not take the whole experiment list down with it.
+                expFileNames = [ ...
+                    Experiment.filesInFolderOrEmpty(Experiment.PATH_ALL_EXPERIMENTS, 'Experiments'), ...
+                    Experiment.filesInFolderOrEmpty(Experiment.PATH_CALIBRATIONS, 'Calibrations'), ...
+                    Experiment.trackableFilesOrEmpty()];
                 
                 % Extract names
                 expClassNames = PathHelper.removeDotSuffix(expFileNames);
@@ -2136,13 +2303,48 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
                         warning(err.message)
                     end
                 end
+                % Both lists are appended to, so that index i always refers
+                % to the same experiment in each. Previously only expNames
+                % grew here, which left the two lists a different length and
+                % made getExpByName index past the end of expClassNames.
                 expNames{end+1} = SpcmCounter.NAME;     % todo: think about this
+                expClassNames{end+1} = 'SpcmCounter';
             end
-            
+
             expNamesCell = expNames;
             expClassNamesCell = expClassNames;
         end
-        
+
+        function fileNames = filesInFolderOrEmpty(folder, description)
+            % All .m files in a folder, or {} (with a warning) if the folder
+            % cannot be read. Used so that experiment discovery degrades
+            % gracefully instead of failing outright.
+            fileNames = {};
+            try
+                if ~PathHelper.isFolderExists(folder)
+                    warning('Could not find the %s folder at "%s". Skipping it.', description, folder);
+                    return
+                end
+                [~, fileNames] = PathHelper.getAllFilesInFolder(folder, 'm');
+            catch err
+                warning('Could not read the %s folder at "%s": %s', description, folder, err.message);
+            end
+        end
+
+        function fileNames = trackableFilesOrEmpty()
+            % Trackable.PATH_ALL_TRACKABLES resolves against the Google Drive
+            % "NV Lab" folder, and errors outright when that is not mounted.
+            % Reading the constant is therefore wrapped as well.
+            fileNames = {};
+            try
+                folder = Trackable.PATH_ALL_TRACKABLES;
+            catch err
+                warning('Could not resolve the Trackables folder: %s', err.message);
+                return
+            end
+            fileNames = Experiment.filesInFolderOrEmpty(folder, 'Trackables');
+        end
+
         function expName = current()
             % Public getter to private static property
             expName = Experiment.getSetCurrentExp();
@@ -2173,15 +2375,22 @@ classdef (Abstract) Experiment < EventSender & EventListener & Savable
             % need to set it as The Current Experiment
             Experiment.getSetCurrentExp(obj.NAME);
             
+%             sl = SaveLoad.getInstance(Savable.CATEGORY_EXPERIMENTS);
+%             if ~isfield(sl.mLocalSaveStruct, obj.NAME)
+%                 sl.saveParamsToLocalStruct();
+%             end
+%             sl.saveResultsToLocalStruct();
             sl = SaveLoad.getInstance(Savable.CATEGORY_EXPERIMENTS);
-            if ~isfield(sl.mLocalSaveStruct, obj.NAME)
-                sl.saveParamsToLocalStruct();
-            end
+            sl.saveParamsToLocalStruct();     % always regenerate filename/timestamp
             sl.saveResultsToLocalStruct();
             switch nargin
                 case 1
                     % Use case 1
-                    sl.save;
+                    if obj.shouldAutosave
+                        sl.autoSave
+                    else
+                        sl.save;
+                    end
                 case 2
                     filename = PathHelper.getFileNameFromFullPathFile(path);
                     if isempty(filename)

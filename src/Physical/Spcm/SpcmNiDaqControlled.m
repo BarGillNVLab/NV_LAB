@@ -27,9 +27,18 @@ classdef SpcmNiDaqControlled < Spcm & NiDaqControlled
         counterExpTask
         
         % Channel Names
-        niDaqGateChannelName % GATE
-        niDaqCountChannelName % SPCM
-        niDaqPgChannelName % PG
+        DaqGateChannelName % GATE
+        DaqCountChannelName % SPCM
+        DaqPgChannelName % PG
+
+%         added by LION
+        % Scalar counting path (software-gated)
+        useScalarCounting = true;    % turn on robust scalar mode
+        spcmCtrNumber = 0;           % which counter we bind for scalar reads (Ctr0 by default)
+
+        % Physical PFI string for SPCM input (e.g., 'PFI5') for scalar path
+        spcmCountsPFI = '';          % set in constructor from DaqCountsChannel
+
     end
     
     properties (Constant, Hidden)
@@ -39,22 +48,22 @@ classdef SpcmNiDaqControlled < Spcm & NiDaqControlled
     
     
     methods
-        function obj = SpcmNiDaqControlled(name, niDaqGateChannel, niDaqCountsChannel, niDaqPgChannel, ...
+        function obj = SpcmNiDaqControlled(name, DaqGateChannel, DaqCountsChannel, DaqPgChannel, ...
                 channelMinValue, channelMaxValue)
             % Contructor, creates the object and registers the channels in
             % the DAQ.
             obj@Spcm(name);
-            niDaqGateChannelName = sprintf('%s_gate', name);
-            niDaqCountChannelName = sprintf('%s_channel', name);
-            niDaqPgChannelName = sprintf('%s_PG_channel', name);
-            obj@NiDaqControlled({niDaqGateChannelName, niDaqCountChannelName, niDaqPgChannelName}, ...
-                {niDaqGateChannel, niDaqCountsChannel, niDaqPgChannel}, channelMinValue, channelMaxValue);
-            obj.niDaqGateChannelName = niDaqGateChannelName;
-            obj.niDaqCountChannelName = niDaqCountChannelName;
-            obj.niDaqPgChannelName = niDaqPgChannelName;
+            DaqGateChannelName = sprintf('%s_gate', name);
+            DaqCountChannelName = sprintf('%s_channel', name);
+            DaqPgChannelName = sprintf('%s_PG_channel', name);
+            obj@NiDaqControlled({DaqGateChannelName, DaqCountChannelName, DaqPgChannelName}, ...
+                {DaqGateChannel, DaqCountsChannel, DaqPgChannel}, channelMinValue, channelMaxValue);
+            obj.DaqGateChannelName = DaqGateChannelName;
+            obj.DaqCountChannelName = DaqCountChannelName;
+            obj.DaqPgChannelName = DaqPgChannelName;
             
             daq = getObjByName(NiDaq.NAME);
-            obj.isEnabled = daq.readDigital(obj.niDaqGateChannelName);
+            obj.isEnabled = daq.readDigital(obj.DaqGateChannelName);
             obj.nScanCounts = 0;
         end
     end
@@ -63,7 +72,7 @@ classdef SpcmNiDaqControlled < Spcm & NiDaqControlled
         function setSPCMEnable(obj, newBooleanValue)
             % Enables/Disables the SPCM.
             daq = getObjByName(NiDaq.NAME);
-            daq.writeDigital(obj.niDaqGateChannelName, newBooleanValue)
+            daq.writeDigital(obj.DaqGateChannelName, newBooleanValue)
             obj.isEnabled = newBooleanValue;
         end
         
@@ -75,7 +84,7 @@ classdef SpcmNiDaqControlled < Spcm & NiDaqControlled
             obj.nTimeCounts = integrationTimeInSec*100e3; % 100kHz basis.
             
             niDaq = getObjByName(NiDaq.NAME);
-            obj.counterTimeTask = CreateDAQEdgeCountingMeas(niDaq,  obj.nTimeCounts, obj.niDaqCountChannelName, niDaq.CHANNEL_100kHZ);
+            obj.counterTimeTask = CreateDAQEdgeCountingMeas(niDaq,  obj.nTimeCounts, obj.DaqCountChannelName, niDaq.CHANNEL_100kHZ);
             niDaq.startTask(obj.counterTimeTask);
         end
         
@@ -91,11 +100,13 @@ classdef SpcmNiDaqControlled < Spcm & NiDaqControlled
                 errCodeSlow = '-200279'; % "The application is not able to keep up with the hardware acquisition."
                 errCodeTaskAbort = '-88709'; % "The specified operation cannot be performed because a task has been aborted [...]"
                 
-                if contains(msg, errCodeSlow) 
-                    % There was NiDaq reset, we can now safely resume
-                    err2warning(err);
-                    countsSPCM = obj.readEdgeCounting(obj.counterTimeTask, obj.nTimeCounts, obj.counterIntegrationTime);
-                elseif contains(msg, errCodeTaskAbort)
+                if contains(msg, errCodeSlow) || contains(msg, errCodeTaskAbort)
+                    % The error reset the card (NiDaq.checkError), which
+                    % killed the task: re-reading it only gives -88709.
+                    % Replace it with a fresh one and read again.
+                    if contains(msg, errCodeSlow); err2warning(err); end
+                    niDaq = getObjByName(NiDaq.NAME);
+                    try; niDaq.endTask(obj.counterTimeTask); catch; end
                     obj.prepareReadByTime(obj.counterIntegrationTime)
                     countsSPCM = obj.readEdgeCounting(obj.counterTimeTask, obj.nTimeCounts, obj.counterIntegrationTime);
                 else
@@ -198,7 +209,7 @@ classdef SpcmNiDaqControlled < Spcm & NiDaqControlled
             
             daq = getObjByName(NiDaq.NAME);
             task = daq.CreateDAQPulseWidthMeas(nReads, ...
-                obj.niDaqCountChannelName, obj.niDaqPgChannelName); % Set pulse-width measurement
+                obj.DaqCountChannelName, obj.DaqPgChannelName); % Set pulse-width measurement
             obj.counterExpTask = task;
 
             daq.startTask(obj.counterExpTask);
@@ -243,6 +254,7 @@ classdef SpcmNiDaqControlled < Spcm & NiDaqControlled
             daq = getObjByName(NiDaq.NAME);
             daq.endTask(obj.counterExpTask);
         end
+
     %%% End (by PulseGenerator) %%%
     end
     
@@ -253,10 +265,10 @@ classdef SpcmNiDaqControlled < Spcm & NiDaqControlled
             % Creates the measurment in the DAQ according to the parameters
             % in the object.
             if obj.fastScan
-                obj.counterScanSPCMTask = niDaq.CreateDAQEdgeCountingMeas(obj.nScanCounts, obj.niDaqCountChannelName, obj.scanningStageName, 0);
+                obj.counterScanSPCMTask = niDaq.CreateDAQEdgeCountingMeas(obj.nScanCounts, obj.DaqCountChannelName, obj.scanningStageName, 0);
                 obj.counterScanTimeTask = niDaq.CreateDAQEdgeCountingMeas(obj.nScanCounts, niDaq.CHANNEL_100MHZ, obj.scanningStageName, 1);
             else
-                obj.counterScanSPCMTask = niDaq.CreateDAQPulseWidthMeas(obj.nScanCounts, obj.niDaqCountChannelName, obj.scanningStageName, 0);
+                obj.counterScanSPCMTask = niDaq.CreateDAQPulseWidthMeas(obj.nScanCounts, obj.DaqCountChannelName, obj.scanningStageName, 0);
                 obj.counterScanTimeTask = niDaq.CreateDAQPulseWidthMeas(obj.nScanCounts, niDaq.CHANNEL_100MHZ, obj.scanningStageName, 1);
                 obj.countsLastSPCM = 0;
                 obj.countsLastTime = 0;
@@ -296,6 +308,7 @@ classdef SpcmNiDaqControlled < Spcm & NiDaqControlled
             % edge counting with a pause trigger. This means that we need to
             % add a 0 in the beginning of the read vector, and then caculate
             % the difference between pairs of readings.
+            % OLD code:
             if ~exist('countsLast', 'var')
                 countsLast = 0;
             end
@@ -305,7 +318,6 @@ classdef SpcmNiDaqControlled < Spcm & NiDaqControlled
             countsLast = countsAccum(end);
         end
     end
-    
     %%%
     methods % DAQ function
         function onNiDaqReset(obj, niDaq)
