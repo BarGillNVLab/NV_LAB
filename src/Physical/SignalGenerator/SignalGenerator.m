@@ -53,7 +53,7 @@ classdef SignalGenerator < BaseObject
         
         function initialize(obj, SGstruct)
             if ~iscell(SGstruct)
-                SGstruct ={SGstruct};
+                SGstruct = {SGstruct};
             end
             obj.FGs = {};
             obj.AWGs = {};
